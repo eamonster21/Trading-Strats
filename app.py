@@ -8,18 +8,17 @@ from datetime import datetime, timedelta
 
 # Page Configuration
 st.set_page_config(
-    page_title="Multi-Indicator Tranche Backtester",
+    page_title="Continuous Multi-Indicator Tranche Backtester",
     page_icon="📈",
     layout="wide"
 )
 
-st.title("📈 Multi-Indicator 3-Tranche Investment Backtester")
-st.markdown("Test multi-tranche accumulation strategies against historical market data.")
+st.title("📈 Continuous 3-Tranche Investment Backtester")
+st.markdown("Simulate continuous monthly capital deposits and tranche entries whenever indicator conditions trigger.")
 
 # --- SIDEBAR CONTROLS ---
 st.sidebar.header("1. Asset & Date Selection")
 
-# Dropdown list of assets
 TICKER_LIST = [
     "SPY", "QQQ", "VOO", "IVV", "VTI", 
     "AAPL", "MSFT", "GOOGL", "AMZN", "NVDA", "TSLA",
@@ -28,23 +27,23 @@ TICKER_LIST = [
 
 selected_ticker = st.sidebar.selectbox("Select Asset Ticker:", TICKER_LIST)
 custom_ticker = st.sidebar.text_input("Or enter custom ticker (e.g., META, AAPL):", value="").strip().upper()
-
-# Use custom ticker if typed, otherwise fall back to dropdown selection
 ticker_symbol = custom_ticker if custom_ticker else selected_ticker
 
 col_s1, col_s2 = st.sidebar.columns(2)
 start_date = col_s1.date_input("Start Date", value=datetime.today() - timedelta(days=730))
 end_date = col_s2.date_input("End Date", value=datetime.today())
 
-total_budget = st.sidebar.number_input("Total Strategy Budget ($)", value=10000, step=1000)
+st.sidebar.header("2. Capital & Cashflow Model")
+initial_capital = st.sidebar.number_input("Initial Starting Lump Sum ($)", value=10000, step=1000)
+monthly_contribution = st.sidebar.number_input("Monthly Contribution ($/month)", value=1000, step=100)
 
-st.sidebar.header("2. Strategy & Indicator Setup")
+st.sidebar.header("3. Strategy & Indicator Setup")
 indicator_choice = st.sidebar.selectbox(
     "Primary Technical Indicator",
     ["RSI (Relative Strength Index)", "MACD (Moving Average Convergence Divergence)", "Moving Average Crossover (MA)"]
 )
 
-# Dynamic Indicator Parameters
+# Indicator Parameters
 if indicator_choice == "RSI (Relative Strength Index)":
     rsi_period = st.sidebar.slider("RSI Period", min_value=5, max_value=30, value=14)
     t1_thresh = st.sidebar.slider("Tranche 1 Trigger (RSI <=)", 10, 45, 30)
@@ -62,17 +61,15 @@ elif indicator_choice == "Moving Average Crossover (MA)":
     long_ma = st.sidebar.slider("Long MA Period", 20, 200, 50)
 
 
-# --- DATA FETCHING & DATE ERROR CROSS-CHECKING ---
+# --- DATA FETCHING & VALIDATION ---
 @st.cache_data
 def load_data(ticker, start, end):
-    # Add 1 day to end_date so yfinance includes the full ending day
     adjusted_end = end + timedelta(days=1)
     df = yf.download(ticker, start=start, end=adjusted_end, auto_adjust=True, progress=False)
     
     if df.empty:
         return pd.DataFrame()
         
-    # Handle yfinance MultiIndex columns (version >= 0.2.30)
     if isinstance(df.columns, pd.MultiIndex):
         try:
             df = df.xs(ticker, axis=1, level=1)
@@ -82,7 +79,6 @@ def load_data(ticker, start, end):
     df.columns = [str(col).capitalize() for col in df.columns]
     return df
 
-# Validate Date Ranges
 if start_date >= end_date:
     st.error("Date Error: Start Date must be earlier than End Date.")
     st.stop()
@@ -91,10 +87,10 @@ try:
     df = load_data(ticker_symbol, start_date, end_date)
     
     if df.empty or 'Close' not in df.columns:
-        st.error(f"No valid price data returned for '{ticker_symbol}' between {start_date} and {end_date}. Check if the date range precedes the asset's inception date.")
+        st.error(f"No valid price data returned for '{ticker_symbol}' between {start_date} and {end_date}.")
         st.stop()
 
-    # Calculate Selected Indicator Signals
+    # Calculate Indicators & Tranche Signal Triggers
     df['Signal_T1'] = False
     df['Signal_T2'] = False
     df['Signal_T3'] = False
@@ -135,75 +131,116 @@ try:
 
     df = df.dropna()
 
-    # --- TRANCHE SIMULATION LOGIC ---
-    cash = total_budget
+    # --- CONTINUOUS MULTI-TRANCHE SIMULATION LOGIC ---
+    cash_pool = initial_capital
     shares_owned = 0
-    tranches_deployed = 0
-    tranche_size = total_budget / 3
-    days_in_window = 0
+    
+    # Baseline comparison (DCA on day 1 of month vs Lump sum)
+    dca_shares = initial_capital / float(df['Close'].iloc[0])
+    dca_cash = 0
+    
+    current_month = None
+    tranches_in_current_cycle = 0
+    cooldown_days = 0
+    
+    total_invested_capital = initial_capital
     
     portfolio_history = []
+    dca_history = []
+    cash_history = []
     execution_log = []
 
     for index, row in df.iterrows():
         price = float(row['Close'])
         
-        if tranches_deployed > 0:
-            days_in_window += 1
+        # Monthly Capital Ingestion (Triggers on first trading day of new month)
+        if current_month != index.month:
+            if current_month is not None:  # Exclude day 1 initial deposit
+                cash_pool += monthly_contribution
+                total_invested_capital += monthly_contribution
+                
+                # Benchmark DCA executes purchase monthly on 1st trading day
+                dca_shares += monthly_contribution / price
+                
+            current_month = index.month
 
-        # Tranche 1
-        if tranches_deployed == 0 and row['Signal_T1']:
-            bought = tranche_size / price
-            shares_owned += bought
-            cash -= tranche_size
-            tranches_deployed = 1
-            days_in_window = 1
-            execution_log.append((index, "Tranche 1", price))
+        # Reset cycle if indicator recovers (e.g., RSI > threshold + 5)
+        if indicator_choice == "RSI (Relative Strength Index)":
+            if row['Indicator'] > (t1_thresh + 5):
+                tranches_in_current_cycle = 0
 
-        # Tranche 2
-        elif tranches_deployed == 1 and (row['Signal_T2'] or days_in_window >= 10):
-            bought = tranche_size / price
-            shares_owned += bought
-            cash -= tranche_size
-            tranches_deployed = 2
-            execution_log.append((index, "Tranche 2", price))
+        if cooldown_days > 0:
+            cooldown_days -= 1
 
-        # Tranche 3
-        elif tranches_deployed == 2 and (row['Signal_T3'] or days_in_window >= 30):
-            bought = cash
-            shares_owned += bought / price
-            cash = 0
-            tranches_deployed = 3
-            execution_log.append((index, "Tranche 3", price))
+        # Continuous Tranche Deployment Logic (Triggers whenever conditions are met)
+        if cash_pool > 10 and cooldown_days == 0:
+            tranche_amount = cash_pool / 3  # Deploy 1/3 of current accumulated cash pool
+            
+            # Tranche 1 Entry
+            if tranches_in_current_cycle == 0 and row['Signal_T1']:
+                bought = tranche_amount / price
+                shares_owned += bought
+                cash_pool -= tranche_amount
+                tranches_in_current_cycle = 1
+                cooldown_days = 3  # Prevent multi-buying on identical candles
+                execution_log.append((index, "T1 Buy", price))
 
-        current_value = cash + (shares_owned * price)
-        portfolio_history.append(current_value)
+            # Tranche 2 Entry
+            elif tranches_in_current_cycle == 1 and row['Signal_T2']:
+                bought = tranche_amount / price
+                shares_owned += bought
+                cash_pool -= tranche_amount
+                tranches_in_current_cycle = 2
+                cooldown_days = 3
+                execution_log.append((index, "T2 Buy", price))
+
+            # Tranche 3 Entry
+            elif tranches_in_current_cycle == 2 and row['Signal_T3']:
+                bought = tranche_amount / price
+                shares_owned += bought
+                cash_pool -= tranche_amount
+                tranches_in_current_cycle = 3
+                cooldown_days = 3
+                execution_log.append((index, "T3 Buy", price))
+
+        # Track daily total value
+        current_strategy_val = cash_pool + (shares_owned * price)
+        current_dca_val = (dca_shares * price)
+        
+        portfolio_history.append(current_strategy_val)
+        dca_history.append(current_dca_val)
+        cash_history.append(cash_pool)
 
     df['Portfolio_Value'] = portfolio_history
-    initial_price = float(df['Close'].iloc[0])
-    df['Lump_Sum_Value'] = (total_budget / initial_price) * df['Close']
+    df['DCA_Value'] = dca_history
+    df['Cash_Reserve'] = cash_history
 
     # --- KPI METRICS ---
     final_tranche_val = df['Portfolio_Value'].iloc[-1]
-    final_lump_val = df['Lump_Sum_Value'].iloc[-1]
-    tranche_return = ((final_tranche_val / total_budget) - 1) * 100
-    lump_return = ((final_lump_val / total_budget) - 1) * 100
+    final_dca_val = df['DCA_Value'].iloc[-1]
+    final_cash_reserve = df['Cash_Reserve'].iloc[-1]
+    
+    tranche_return = ((final_tranche_val / total_invested_capital) - 1) * 100
+    dca_return = ((final_dca_val / total_invested_capital) - 1) * 100
 
     m1, m2, m3, m4 = st.columns(4)
-    m1.metric("3-Tranche Strategy Value", f"${final_tranche_val:,.2f}", f"{tranche_return:+.2f}%")
-    m2.metric("Lump Sum Value", f"${final_lump_val:,.2f}", f"{lump_return:+.2f}%")
-    m3.metric("Alpha (Strategy vs Lump)", f"${final_tranche_val - final_lump_val:,.2f}", f"{tranche_return - lump_return:+.2f}%")
-    m4.metric("Tranches Executed", f"{tranches_deployed} / 3")
+    m1.metric("Strategy Value", f"${final_tranche_val:,.2f}", f"{tranche_return:+.2f}%")
+    m2.metric("Standard Monthly DCA Value", f"${final_dca_val:,.2f}", f"{dca_return:+.2f}%")
+    m3.metric("Total Capital Deposited", f"${total_invested_capital:,.2f}")
+    m4.metric("Uninvested Cash Reserve", f"${final_cash_reserve:,.2f}")
 
     # --- INTERACTIVE PLOTLY CHART ---
     fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.08, row_heights=[0.7, 0.3])
 
-    fig.add_trace(go.Scatter(x=df.index, y=df['Portfolio_Value'], name="3-Tranche Strategy", line=dict(color="#2563eb", width=2)), row=1, col=1)
-    fig.add_trace(go.Scatter(x=df.index, y=df['Lump_Sum_Value'], name="Lump Sum Entry", line=dict(color="#94a3b8", dash="dash")), row=1, col=1)
+    # Portfolio Performance
+    fig.add_trace(go.Scatter(x=df.index, y=df['Portfolio_Value'], name="Tranche Strategy", line=dict(color="#2563eb", width=2)), row=1, col=1)
+    fig.add_trace(go.Scatter(x=df.index, y=df['DCA_Value'], name="Standard Monthly DCA", line=dict(color="#94a3b8", dash="dash")), row=1, col=1)
 
+    # Executed Tranche Buy Annotations
     for date, label, p_price in execution_log:
         fig.add_annotation(x=date, y=df.loc[date, 'Portfolio_Value'], text=f"<b>{label}</b>", showarrow=True, arrowhead=2, row=1, col=1)
 
+    # Indicator or Cash Reserve Tracking
     if indicator_choice == "RSI (Relative Strength Index)":
         fig.add_trace(go.Scatter(x=df.index, y=df['Indicator'], name="RSI", line=dict(color="#8b5cf6")), row=2, col=1)
         fig.add_hline(y=t1_thresh, line_dash="dot", line_color="orange", row=2, col=1)
@@ -214,7 +251,7 @@ try:
         fig.add_trace(go.Scatter(x=df.index, y=df['Short_MA'], name="Short MA", line=dict(color="#f59e0b")), row=2, col=1)
         fig.add_trace(go.Scatter(x=df.index, y=df['Long_MA'], name="Long MA", line=dict(color="#ef4444")), row=2, col=1)
 
-    fig.update_layout(height=600, title_text=f"{ticker_symbol} Backtest Performance", hovermode="x unified")
+    fig.update_layout(height=600, title_text=f"{ticker_symbol} Continuous Backtest Performance", hovermode="x unified")
     st.plotly_chart(fig, use_container_width=True)
 
 except Exception as e:
