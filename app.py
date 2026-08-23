@@ -137,7 +137,6 @@ try:
     
     # Baseline comparison (DCA on day 1 of month vs Lump sum)
     dca_shares = initial_capital / float(df['Close'].iloc[0])
-    dca_cash = 0
     
     current_month = None
     tranches_in_current_cycle = 0
@@ -148,66 +147,22 @@ try:
     portfolio_history = []
     dca_history = []
     cash_history = []
+    drawdown_history = []
     execution_log = []
 
-    for index, row in df.iterrows():
-        price = float(row['Close'])
-
-        # Add these initializations before your for-loop:
     peak_portfolio_val = initial_capital
-    drawdown_history = []
-    
-    # Inside your existing for-loop:
-    for index, row in df.iterrows():
-        price = float(row['Close'])
-        
-        # ... [Your existing monthly capital ingestion logic] ...
-
-        # Continuous Tranche Deployment Logic
-        if cash_pool > 10 and cooldown_days == 0:
-            tranche_amount = cash_pool / 3
-            
-            # Tranche 1 Entry
-            if tranches_in_current_cycle == 0 and row['Signal_T1']:
-                bought = tranche_amount / price
-                shares_owned += bought
-                cash_pool -= tranche_amount
-                tranches_in_current_cycle = 1
-                cooldown_days = 3
-                # LOG DETAILS: Date, Action, Price, Cash Spent, Remaining Cash
-                execution_log.append({
-                    "Date": index.strftime('%Y-%m-%d'),
-                    "Action": "Tranche 1",
-                    "Price": f"${price:,.2f}",
-                    "Amount Invested": f"${tranche_amount:,.2f}",
-                    "Remaining Cash": f"${cash_pool:,.2f}"
-                })
-
-            # Repeat the execution_log.append(...) structure above for Tranche 2 and Tranche 3
-
-        # Track daily total value and peak drawdown
-        current_strategy_val = cash_pool + (shares_owned * price)
-        
-        if current_strategy_val > peak_portfolio_val:
-            peak_portfolio_val = current_strategy_val
-        
-        # Daily Drawdown Calculation (%)
-        daily_dd = ((current_strategy_val - peak_portfolio_val) / peak_portfolio_val) * 100
-        drawdown_history.append(daily_dd)
-        
-        # ... [Your existing portfolio_history.append(...) logic] ...
 
     for index, row in df.iterrows():
         price = float(row['Close'])
-        
-        # Monthly Capital Ingestion (Must be indented 8 spaces)
+
+        # Monthly Capital Ingestion (Triggers on first trading day of new month)
         if current_month != index.month:
             if current_month is not None:  # Exclude day 1 initial deposit
                 cash_pool += monthly_contribution
                 total_invested_capital += monthly_contribution
-                dca_shares += monthly_contribution / price
                 
-            current_month = index.month
+                # Benchmark DCA executes purchase monthly on 1st trading day
+                dca_shares += monthly_contribution / price
                 
             current_month = index.month
 
@@ -221,7 +176,7 @@ try:
 
         # Continuous Tranche Deployment Logic (Triggers whenever conditions are met)
         if cash_pool > 10 and cooldown_days == 0:
-            tranche_amount = cash_pool / 3  # Deploy 1/3 of current accumulated cash pool
+            tranche_amount = cash_pool / 3  # Deploy 1/3 of accumulated cash pool
             
             # Tranche 1 Entry
             if tranches_in_current_cycle == 0 and row['Signal_T1']:
@@ -229,8 +184,15 @@ try:
                 shares_owned += bought
                 cash_pool -= tranche_amount
                 tranches_in_current_cycle = 1
-                cooldown_days = 3  # Prevent multi-buying on identical candles
-                execution_log.append((index, "T1 Buy", price))
+                cooldown_days = 3
+                execution_log.append({
+                    "Date_Obj": index,
+                    "Date": index.strftime('%Y-%m-%d'),
+                    "Action": "Tranche 1",
+                    "Price": f"${price:,.2f}",
+                    "Amount Invested": f"${tranche_amount:,.2f}",
+                    "Remaining Cash": f"${cash_pool:,.2f}"
+                })
 
             # Tranche 2 Entry
             elif tranches_in_current_cycle == 1 and row['Signal_T2']:
@@ -239,7 +201,14 @@ try:
                 cash_pool -= tranche_amount
                 tranches_in_current_cycle = 2
                 cooldown_days = 3
-                execution_log.append((index, "T2 Buy", price))
+                execution_log.append({
+                    "Date_Obj": index,
+                    "Date": index.strftime('%Y-%m-%d'),
+                    "Action": "Tranche 2",
+                    "Price": f"${price:,.2f}",
+                    "Amount Invested": f"${tranche_amount:,.2f}",
+                    "Remaining Cash": f"${cash_pool:,.2f}"
+                })
 
             # Tranche 3 Entry
             elif tranches_in_current_cycle == 2 and row['Signal_T3']:
@@ -248,19 +217,36 @@ try:
                 cash_pool -= tranche_amount
                 tranches_in_current_cycle = 3
                 cooldown_days = 3
-                execution_log.append((index, "T3 Buy", price))
+                execution_log.append({
+                    "Date_Obj": index,
+                    "Date": index.strftime('%Y-%m-%d'),
+                    "Action": "Tranche 3",
+                    "Price": f"${price:,.2f}",
+                    "Amount Invested": f"${tranche_amount:,.2f}",
+                    "Remaining Cash": f"${cash_pool:,.2f}"
+                })
 
-        # Track daily total value
+        # Track daily portfolio value
         current_strategy_val = cash_pool + (shares_owned * price)
         current_dca_val = (dca_shares * price)
+        
+        # Calculate Peak and Drawdown
+        if current_strategy_val > peak_portfolio_val:
+            peak_portfolio_val = current_strategy_val
+            
+        daily_dd = ((current_strategy_val - peak_portfolio_val) / peak_portfolio_val) * 100
         
         portfolio_history.append(current_strategy_val)
         dca_history.append(current_dca_val)
         cash_history.append(cash_pool)
+        drawdown_history.append(daily_dd)
 
     df['Portfolio_Value'] = portfolio_history
     df['DCA_Value'] = dca_history
     df['Cash_Reserve'] = cash_history
+    df['Drawdown'] = drawdown_history
+    
+    max_drawdown = df['Drawdown'].min()
 
     # --- KPI METRICS ---
     final_tranche_val = df['Portfolio_Value'].iloc[-1]
@@ -284,8 +270,18 @@ try:
     fig.add_trace(go.Scatter(x=df.index, y=df['DCA_Value'], name="Standard Monthly DCA", line=dict(color="#94a3b8", dash="dash")), row=1, col=1)
 
     # Executed Tranche Buy Annotations
-    for date, label, p_price in execution_log:
-        fig.add_annotation(x=date, y=df.loc[date, 'Portfolio_Value'], text=f"<b>{label}</b>", showarrow=True, arrowhead=2, row=1, col=1)
+    for log in execution_log:
+        trade_date = log["Date_Obj"]
+        trade_label = log["Action"]
+        if trade_date in df.index:
+            fig.add_annotation(
+                x=trade_date, 
+                y=df.loc[trade_date, 'Portfolio_Value'], 
+                text=f"<b>{trade_label}</b>", 
+                showarrow=True, 
+                arrowhead=2, 
+                row=1, col=1
+            )
 
     # Indicator or Cash Reserve Tracking
     if indicator_choice == "RSI (Relative Strength Index)":
@@ -301,9 +297,9 @@ try:
     fig.update_layout(height=600, title_text=f"{ticker_symbol} Continuous Backtest Performance", hovermode="x unified")
     st.plotly_chart(fig, use_container_width=True)
 
-    # --- PERFORMANCE OVERTIME & DRAWDOWN SECTION ---
+    # --- PERFORMANCE & RISK METRICS ---
     st.markdown("---")
-    st.subheader("📊 Strategy Performance & Risk Metrics")
+    st.subheader("📊 Risk & Drawdown Metrics")
     
     col_d1, col_d2, col_d3 = st.columns(3)
     col_d1.metric("Max Portfolio Drawdown", f"{max_drawdown:.2f}%")
@@ -319,7 +315,7 @@ try:
     st.subheader("📜 Tranche Execution Log")
     
     if execution_log:
-        trade_df = pd.DataFrame(execution_log)
+        trade_df = pd.DataFrame(execution_log).drop(columns=["Date_Obj"])
         st.dataframe(trade_df, use_container_width=True)
     else:
         st.info("No tranche entries were triggered during this period based on your indicator thresholds.")
