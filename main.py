@@ -1,34 +1,124 @@
+import streamlit as st
 import yfinance as yf
 import pandas as pd
 import numpy as np
-import matplotlib.pyplot as plt
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 
-def calculate_rsi(data, window=14):
-    """Calculates the Relative Strength Index (RSI)."""
-    delta = data['Close'].diff()
-    gain = (delta.where(delta > 0, 0)).rolling(window=window).mean()
-    loss = (-delta.where(delta < 0, 0)).rolling(window=window).mean()
-    
-    rs = gain / loss
-    rsi = 100 - (100 / (1 + rs))
-    return rsi
+# Page Configuration
+st.set_page_config(
+    page_title="Multi-Indicator Tranche Backtester",
+    page_icon="📈",
+    layout="wide"
+)
 
-def run_3_tranche_backtest(ticker_symbol, start_date, end_date, total_budget=10000):
-    print(f"Fetching historical data for {ticker_symbol}...")
+st.title("📈 Multi-Indicator 3-Tranche Investment Backtester")
+st.markdown("Test multi-tranche accumulation strategies against historical market data.")
+
+# --- SIDEBAR CONTROLS ---
+st.sidebar.header("1. Asset & Date Selection")
+ticker_symbol = st.sidebar.text_input("Ticker Symbol (e.g. SPY, AAPL, E26.SI, BTC-USD)", value="SPY").strip().upper()
+
+col_s1, col_s2 = st.sidebar.columns(2)
+start_date = col_s1.date_input("Start Date", pd.to_datetime("2023-01-01"))
+end_date = col_s2.date_input("End Date", pd.to_datetime("2024-01-01"))
+
+total_budget = st.sidebar.number_input("Total Strategy Budget ($)", value=10000, step=1000)
+
+st.sidebar.header("2. Strategy & Indicator Setup")
+indicator_choice = st.sidebar.selectbox(
+    "Primary Technical Indicator",
+    ["RSI (Relative Strength Index)", "MACD (Moving Average Convergence Divergence)", "Moving Average Crossover (MA)"]
+)
+
+# Dynamic Indicator Parameters
+if indicator_choice == "RSI (Relative Strength Index)":
+    rsi_period = st.sidebar.slider("RSI Period", min_value=5, max_value=30, value=14)
+    t1_thresh = st.sidebar.slider("Tranche 1 Trigger (RSI <=)", 10, 45, 30)
+    t2_thresh = st.sidebar.slider("Tranche 2 Trigger (RSI <=)", 10, 40, 25)
+    t3_thresh = st.sidebar.slider("Tranche 3 Trigger (RSI <=)", 5, 35, 20)
+
+elif indicator_choice == "MACD (Moving Average Convergence Divergence)":
+    fast_period = st.sidebar.number_input("Fast EMA", value=12)
+    slow_period = st.sidebar.number_input("Slow EMA", value=26)
+    signal_period = st.sidebar.number_input("Signal Line", value=9)
+
+elif indicator_choice == "Moving Average Crossover (MA)":
+    ma_type = st.sidebar.radio("MA Type", ["SMA (Simple)", "EMA (Exponential)"])
+    short_ma = st.sidebar.slider("Short MA Period", 5, 50, 20)
+    long_ma = st.sidebar.slider("Long MA Period", 20, 200, 50)
+
+
+# --- DATA FETCHING & INDICATOR CALCULATION ---
+@st.cache_data
+def load_data(ticker, start, end):
+    # Download data with explicit auto_adjust and progress disabled
+    df = yf.download(ticker, start=start, end=end, auto_adjust=True, progress=False)
     
-    # Download data with explicit auto_adjust
-    df = yf.download(ticker_symbol, start=start_date, end=end_date, auto_adjust=True)
-    
-    # Handle multi-index column structures returned by newer yfinance versions
-    if isinstance(df.columns, pd.MultiIndex):
-        df = df.xs(ticker_symbol, axis=1, level=1)
-        
     if df.empty:
-        raise ValueError(f"No data returned for '{ticker_symbol}'. Check ticker or date range.")
+        return pd.DataFrame()
+        
+    # Handle yfinance MultiIndex columns (version >= 0.2.30)
+    if isinstance(df.columns, pd.MultiIndex):
+        try:
+            df = df.xs(ticker, axis=1, level=1)
+        except KeyError:
+            df = df.droplevel(1, axis=1)
+
+    # Clean up column names to simple standard format
+    df.columns = [str(col).capitalize() for col in df.columns]
     
-    df['RSI'] = calculate_rsi(df)
+    return df
+
+try:
+    df = load_data(ticker_symbol, start_date, end_date)
+    
+    if df.empty or 'Close' not in df.columns:
+        st.error(f"No valid price data returned for '{ticker_symbol}'. Please verify the ticker symbol (e.g. SPY, AAPL) and date range.")
+        st.stop()
+
+    # Calculate Selected Indicator Signals
+    df['Signal_T1'] = False
+    df['Signal_T2'] = False
+    df['Signal_T3'] = False
+
+    if indicator_choice == "RSI (Relative Strength Index)":
+        delta = df['Close'].diff()
+        gain = (delta.where(delta > 0, 0)).rolling(window=rsi_period).mean()
+        loss = (-delta.where(delta < 0, 0)).rolling(window=rsi_period).mean()
+        rs = gain / loss
+        df['Indicator'] = 100 - (100 / (1 + rs))
+        
+        df['Signal_T1'] = df['Indicator'] <= t1_thresh
+        df['Signal_T2'] = df['Indicator'] <= t2_thresh
+        df['Signal_T3'] = df['Indicator'] <= t3_thresh
+
+    elif indicator_choice == "MACD (Moving Average Convergence Divergence)":
+        ema_fast = df['Close'].ewm(span=fast_period, adjust=False).mean()
+        ema_slow = df['Close'].ewm(span=slow_period, adjust=False).mean()
+        df['MACD'] = ema_fast - ema_slow
+        df['Signal_Line'] = df['MACD'].ewm(span=signal_period, adjust=False).mean()
+        df['Histogram'] = df['MACD'] - df['Signal_Line']
+        
+        df['Signal_T1'] = (df['Histogram'] < 0) & (df['Histogram'] > df['Histogram'].shift(1))
+        df['Signal_T2'] = (df['MACD'] < 0) & (df['MACD'] > df['Signal_Line'])
+        df['Signal_T3'] = df['MACD'] < df['MACD'].min() * 0.5
+
+    elif indicator_choice == "Moving Average Crossover (MA)":
+        if ma_type == "SMA (Simple)":
+            df['Short_MA'] = df['Close'].rolling(window=short_ma).mean()
+            df['Long_MA'] = df['Close'].rolling(window=long_ma).mean()
+        else:
+            df['Short_MA'] = df['Close'].ewm(span=short_ma, adjust=False).mean()
+            df['Long_MA'] = df['Close'].ewm(span=long_ma, adjust=False).mean()
+            
+        df['Signal_T1'] = df['Close'] <= df['Short_MA']
+        df['Signal_T2'] = df['Close'] <= df['Long_MA']
+        df['Signal_T3'] = df['Close'] <= (df['Long_MA'] * 0.95)
+
     df = df.dropna()
 
+    # --- TRANCHE SIMULATION LOGIC ---
     cash = total_budget
     shares_owned = 0
     tranches_deployed = 0
@@ -36,81 +126,82 @@ def run_3_tranche_backtest(ticker_symbol, start_date, end_date, total_budget=100
     days_in_window = 0
     
     portfolio_history = []
+    execution_log = []
 
     for index, row in df.iterrows():
-        price = row['Close'].item()
-        rsi = row['RSI'].item()
+        price = float(row['Close'])
         
-        # Increment tracking window
         if tranches_deployed > 0:
             days_in_window += 1
 
-        # Tranche 1 Entry
-        if tranches_deployed == 0 and rsi <= 30:
+        # Tranche 1
+        if tranches_deployed == 0 and row['Signal_T1']:
             bought = tranche_size / price
             shares_owned += bought
             cash -= tranche_size
             tranches_deployed = 1
             days_in_window = 1
-            print(f"[{index.strftime('%Y-%m-%d')}] Tranche 1 Executed @ ${price:.2f} (RSI: {rsi:.1f})")
+            execution_log.append((index, "Tranche 1", price))
 
-        # Tranche 2 Entry
-        elif tranches_deployed == 1 and (rsi <= 25 or days_in_window >= 10):
+        # Tranche 2
+        elif tranches_deployed == 1 and (row['Signal_T2'] or days_in_window >= 10):
             bought = tranche_size / price
             shares_owned += bought
             cash -= tranche_size
             tranches_deployed = 2
-            print(f"[{index.strftime('%Y-%m-%d')}] Tranche 2 Executed @ ${price:.2f} (RSI: {rsi:.1f})")
+            execution_log.append((index, "Tranche 2", price))
 
-        # Tranche 3 Entry
-        elif tranches_deployed == 2 and (rsi <= 20 or days_in_window >= 30):
-            bought = cash  # Deploy remaining cash balance
+        # Tranche 3
+        elif tranches_deployed == 2 and (row['Signal_T3'] or days_in_window >= 30):
+            bought = cash
             shares_owned += bought / price
             cash = 0
             tranches_deployed = 3
-            print(f"[{index.strftime('%Y-%m-%d')}] Tranche 3 Executed @ ${price:.2f} (RSI: {rsi:.1f})")
+            execution_log.append((index, "Tranche 3", price))
 
-        # Track daily total value
         current_value = cash + (shares_owned * price)
         portfolio_history.append(current_value)
 
     df['Portfolio_Value'] = portfolio_history
-    
-    # Benchmarks
-    initial_price = df['Close'].iloc[0].item()
+    initial_price = float(df['Close'].iloc[0])
     df['Lump_Sum_Value'] = (total_budget / initial_price) * df['Close']
 
-    # Performance Summary
+    # --- KPI METRICS ---
     final_tranche_val = df['Portfolio_Value'].iloc[-1]
     final_lump_val = df['Lump_Sum_Value'].iloc[-1]
-    
-    print("\n" + "="*40)
-    print(f"RESULTS FOR {ticker_symbol}")
-    print("="*40)
-    print(f"Initial Capital:        ${total_budget:,.2f}")
-    print(f"3-Tranche Strategy Val: ${final_tranche_val:,.2f} ({((final_tranche_val/total_budget)-1)*100:.2f}%)")
-    print(f"Lump Sum Buy Value:     ${final_lump_val:,.2f} ({((final_lump_val/total_budget)-1)*100:.2f}%)")
-    print(f"Total Tranches Deployed: {tranches_deployed}/3")
-    print("="*40)
+    tranche_return = ((final_tranche_val / total_budget) - 1) * 100
+    lump_return = ((final_lump_val / total_budget) - 1) * 100
 
-    # Plot Chart
-    plt.figure(figsize=(12, 6))
-    plt.plot(df.index, df['Portfolio_Value'], label='3-Tranche RSI Strategy', color='#2563eb', linewidth=2)
-    plt.plot(df.index, df['Lump_Sum_Value'], label='Lump Sum Entry', color='#94a3b8', linestyle='--')
-    plt.title(f'{ticker_symbol} - 3-Tranche RSI Strategy vs Lump Sum')
-    plt.xlabel('Date')
-    plt.ylabel('Portfolio Value ($)')
-    plt.legend()
-    plt.grid(True, alpha=0.3)
-    plt.tight_layout()
-    plt.savefig('backtest_result.png')
-    print("Saved chart to backtest_result.png")
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("3-Tranche Strategy Value", f"${final_tranche_val:,.2f}", f"{tranche_return:+.2f}%")
+    m2.metric("Lump Sum Value", f"${final_lump_val:,.2f}", f"{lump_return:+.2f}%")
+    m3.metric("Alpha (Strategy vs Lump)", f"${final_tranche_val - final_lump_val:,.2f}", f"{tranche_return - lump_return:+.2f}%")
+    m4.metric("Tranches Executed", f"{tranches_deployed} / 3")
 
-if __name__ == "__main__":
-    # Customize parameters here
-    TICKER = "AAPL"
-    START_DATE = "2023-01-01"
-    END_DATE = "2024-01-01"
-    CAPITAL = 10000
+    # --- INTERACTIVE PLOTLY CHART ---
+    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.08, row_heights=[0.7, 0.3])
 
-    run_3_tranche_backtest(TICKER, START_DATE, END_DATE, CAPITAL)
+    # Portfolio Performance Line
+    fig.add_trace(go.Scatter(x=df.index, y=df['Portfolio_Value'], name="3-Tranche Strategy", line=dict(color="#2563eb", width=2)), row=1, col=1)
+    fig.add_trace(go.Scatter(x=df.index, y=df['Lump_Sum_Value'], name="Lump Sum Entry", line=dict(color="#94a3b8", dash="dash")), row=1, col=1)
+
+    # Execution Markers
+    for date, label, p_price in execution_log:
+        fig.add_annotation(x=date, y=df.loc[date, 'Portfolio_Value'], text=f"<b>{label}</b>", showarrow=True, arrowhead=2, row=1, col=1)
+
+    # Indicator Visualization Subplot
+    if indicator_choice == "RSI (Relative Strength Index)":
+        fig.add_trace(go.Scatter(x=df.index, y=df['Indicator'], name="RSI", line=dict(color="#8b5cf6")), row=2, col=1)
+        fig.add_hline(y=t1_thresh, line_dash="dot", line_color="orange", row=2, col=1)
+        fig.add_hline(y=t3_thresh, line_dash="dot", line_color="red", row=2, col=1)
+
+    elif indicator_choice == "Moving Average Crossover (MA)":
+        fig.add_trace(go.Scatter(x=df.index, y=df['Close'], name="Price", line=dict(color="#000000")), row=2, col=1)
+        fig.add_trace(go.Scatter(x=df.index, y=df['Short_MA'], name="Short MA", line=dict(color="#f59e0b")), row=2, col=1)
+        fig.add_trace(go.Scatter(x=df.index, y=df['Long_MA'], name="Long MA", line=dict(color="#ef4444")), row=2, col=1)
+
+    fig.update_layout(height=600, title_text=f"{ticker_symbol} Backtest Performance", hovermode="x unified")
+    st.plotly_chart(fig, use_container_width=True)
+
+except Exception as e:
+    st.error(f"Error executing backtest: {e}")
