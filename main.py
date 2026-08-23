@@ -14,17 +14,17 @@ def calculate_rsi(data, window=14):
     return rsi
 
 def run_3_tranche_backtest(ticker_symbol, start_date, end_date, total_budget=10000):
-    """
-    Simulates a 3-tranche RSI accumulation strategy over 30-day windows.
-    - Tranche 1: Deploys 33.3% when RSI <= 30
-    - Tranche 2: Deploys 33.3% when RSI <= 25 (or after 10 days)
-    - Tranche 3: Deploys 33.4% when RSI <= 20 (or at end of 30-day window)
-    """
     print(f"Fetching historical data for {ticker_symbol}...")
-    df = yf.download(ticker_symbol, start=start_date, end=end_date)
     
+    # Download data with explicit auto_adjust
+    df = yf.download(ticker_symbol, start=start_date, end=end_date, auto_adjust=True)
+    
+    # Handle multi-index column structures returned by newer yfinance versions
+    if isinstance(df.columns, pd.MultiIndex):
+        df = df.xs(ticker_symbol, axis=1, level=1)
+        
     if df.empty:
-        raise ValueError("No data returned. Check the ticker symbol and date range.")
+        raise ValueError(f"No data returned for '{ticker_symbol}'. Check ticker or date range.")
     
     df['RSI'] = calculate_rsi(df)
     df = df.dropna()
