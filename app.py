@@ -152,6 +152,53 @@ try:
 
     for index, row in df.iterrows():
         price = float(row['Close'])
+
+        # Add these initializations before your for-loop:
+    peak_portfolio_val = initial_capital
+    drawdown_history = []
+    
+    # Inside your existing for-loop:
+    for index, row in df.iterrows():
+        price = float(row['Close'])
+        
+        # ... [Your existing monthly capital ingestion logic] ...
+
+        # Continuous Tranche Deployment Logic
+        if cash_pool > 10 and cooldown_days == 0:
+            tranche_amount = cash_pool / 3
+            
+            # Tranche 1 Entry
+            if tranches_in_current_cycle == 0 and row['Signal_T1']:
+                bought = tranche_amount / price
+                shares_owned += bought
+                cash_pool -= tranche_amount
+                tranches_in_current_cycle = 1
+                cooldown_days = 3
+                # LOG DETAILS: Date, Action, Price, Cash Spent, Remaining Cash
+                execution_log.append({
+                    "Date": index.strftime('%Y-%m-%d'),
+                    "Action": "Tranche 1",
+                    "Price": f"${price:,.2f}",
+                    "Amount Invested": f"${tranche_amount:,.2f}",
+                    "Remaining Cash": f"${cash_pool:,.2f}"
+                })
+
+            # Repeat the execution_log.append(...) structure above for Tranche 2 and Tranche 3
+
+        # Track daily total value and peak drawdown
+        current_strategy_val = cash_pool + (shares_owned * price)
+        
+        if current_strategy_val > peak_portfolio_val:
+            peak_portfolio_val = current_strategy_val
+        
+        # Daily Drawdown Calculation (%)
+        daily_dd = ((current_strategy_val - peak_portfolio_val) / peak_portfolio_val) * 100
+        drawdown_history.append(daily_dd)
+        
+        # ... [Your existing portfolio_history.append(...) logic] ...
+
+    df['Drawdown'] = drawdown_history
+    max_drawdown = df['Drawdown'].min()  # Peak-to-trough max drawdown
         
         # Monthly Capital Ingestion (Triggers on first trading day of new month)
         if current_month != index.month:
@@ -253,6 +300,29 @@ try:
 
     fig.update_layout(height=600, title_text=f"{ticker_symbol} Continuous Backtest Performance", hovermode="x unified")
     st.plotly_chart(fig, use_container_width=True)
+
+    # --- PERFORMANCE OVERTIME & DRAWDOWN SECTION ---
+    st.markdown("---")
+    st.subheader("📊 Strategy Performance & Risk Metrics")
+    
+    col_d1, col_d2, col_d3 = st.columns(3)
+    col_d1.metric("Max Portfolio Drawdown", f"{max_drawdown:.2f}%")
+    col_d2.metric("Total Trades Executed", f"{len(execution_log)} Tranches")
+    col_d3.metric("Ending Cash Reserve", f"${final_cash_reserve:,.2f}")
+
+    # Drawdown Chart
+    st.markdown("##### Portfolio Drawdown Over Time (%)")
+    st.area_chart(df['Drawdown'])
+
+    # --- EXECUTION LOG TABLE ---
+    st.markdown("---")
+    st.subheader("📜 Tranche Execution Log")
+    
+    if execution_log:
+        trade_df = pd.DataFrame(execution_log)
+        st.dataframe(trade_df, use_container_width=True)
+    else:
+        st.info("No tranche entries were triggered during this period based on your indicator thresholds.")
 
 except Exception as e:
     st.error(f"Error executing backtest: {e}")
