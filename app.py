@@ -4,6 +4,7 @@ import pandas as pd
 import numpy as np
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
+from datetime import datetime, timedelta
 
 # Page Configuration
 st.set_page_config(
@@ -17,11 +18,23 @@ st.markdown("Test multi-tranche accumulation strategies against historical marke
 
 # --- SIDEBAR CONTROLS ---
 st.sidebar.header("1. Asset & Date Selection")
-ticker_symbol = st.sidebar.text_input("Ticker Symbol (e.g. SPY, AAPL, E26.SI, BTC-USD)", value="SPY").strip().upper()
+
+# Dropdown list of assets
+TICKER_LIST = [
+    "SPY", "QQQ", "VOO", "IVV", "VTI", 
+    "AAPL", "MSFT", "GOOGL", "AMZN", "NVDA", "TSLA",
+    "E26.SI", "D05.SI", "BTC-USD", "ETH-USD"
+]
+
+selected_ticker = st.sidebar.selectbox("Select Asset Ticker:", TICKER_LIST)
+custom_ticker = st.sidebar.text_input("Or enter custom ticker (e.g., META, AAPL):", value="").strip().upper()
+
+# Use custom ticker if typed, otherwise fall back to dropdown selection
+ticker_symbol = custom_ticker if custom_ticker else selected_ticker
 
 col_s1, col_s2 = st.sidebar.columns(2)
-start_date = col_s1.date_input("Start Date", pd.to_datetime("2023-01-01"))
-end_date = col_s2.date_input("End Date", pd.to_datetime("2024-01-01"))
+start_date = col_s1.date_input("Start Date", value=datetime.today() - timedelta(days=730))
+end_date = col_s2.date_input("End Date", value=datetime.today())
 
 total_budget = st.sidebar.number_input("Total Strategy Budget ($)", value=10000, step=1000)
 
@@ -49,11 +62,12 @@ elif indicator_choice == "Moving Average Crossover (MA)":
     long_ma = st.sidebar.slider("Long MA Period", 20, 200, 50)
 
 
-# --- DATA FETCHING & INDICATOR CALCULATION ---
+# --- DATA FETCHING & DATE ERROR CROSS-CHECKING ---
 @st.cache_data
 def load_data(ticker, start, end):
-    # Download data with explicit auto_adjust and progress disabled
-    df = yf.download(ticker, start=start, end=end, auto_adjust=True, progress=False)
+    # Add 1 day to end_date so yfinance includes the full ending day
+    adjusted_end = end + timedelta(days=1)
+    df = yf.download(ticker, start=start, end=adjusted_end, auto_adjust=True, progress=False)
     
     if df.empty:
         return pd.DataFrame()
@@ -65,16 +79,19 @@ def load_data(ticker, start, end):
         except KeyError:
             df = df.droplevel(1, axis=1)
 
-    # Clean up column names to simple standard format
     df.columns = [str(col).capitalize() for col in df.columns]
-    
     return df
+
+# Validate Date Ranges
+if start_date >= end_date:
+    st.error("Date Error: Start Date must be earlier than End Date.")
+    st.stop()
 
 try:
     df = load_data(ticker_symbol, start_date, end_date)
     
     if df.empty or 'Close' not in df.columns:
-        st.error(f"No valid price data returned for '{ticker_symbol}'. Please verify the ticker symbol (e.g. SPY, AAPL) and date range.")
+        st.error(f"No valid price data returned for '{ticker_symbol}' between {start_date} and {end_date}. Check if the date range precedes the asset's inception date.")
         st.stop()
 
     # Calculate Selected Indicator Signals
@@ -181,15 +198,12 @@ try:
     # --- INTERACTIVE PLOTLY CHART ---
     fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.08, row_heights=[0.7, 0.3])
 
-    # Portfolio Performance Line
     fig.add_trace(go.Scatter(x=df.index, y=df['Portfolio_Value'], name="3-Tranche Strategy", line=dict(color="#2563eb", width=2)), row=1, col=1)
     fig.add_trace(go.Scatter(x=df.index, y=df['Lump_Sum_Value'], name="Lump Sum Entry", line=dict(color="#94a3b8", dash="dash")), row=1, col=1)
 
-    # Execution Markers
     for date, label, p_price in execution_log:
         fig.add_annotation(x=date, y=df.loc[date, 'Portfolio_Value'], text=f"<b>{label}</b>", showarrow=True, arrowhead=2, row=1, col=1)
 
-    # Indicator Visualization Subplot
     if indicator_choice == "RSI (Relative Strength Index)":
         fig.add_trace(go.Scatter(x=df.index, y=df['Indicator'], name="RSI", line=dict(color="#8b5cf6")), row=2, col=1)
         fig.add_hline(y=t1_thresh, line_dash="dot", line_color="orange", row=2, col=1)
