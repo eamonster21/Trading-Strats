@@ -197,17 +197,17 @@ try:
         
         # ... [Your existing portfolio_history.append(...) logic] ...
 
-    df['Drawdown'] = drawdown_history
-    max_drawdown = df['Drawdown'].min()  # Peak-to-trough max drawdown
+    for index, row in df.iterrows():
+        price = float(row['Close'])
         
-        # Monthly Capital Ingestion (Triggers on first trading day of new month)
+        # Monthly Capital Ingestion (Must be indented 8 spaces)
         if current_month != index.month:
             if current_month is not None:  # Exclude day 1 initial deposit
                 cash_pool += monthly_contribution
                 total_invested_capital += monthly_contribution
-                
-                # Benchmark DCA executes purchase monthly on 1st trading day
                 dca_shares += monthly_contribution / price
+                
+            current_month = index.month
                 
             current_month = index.month
 
