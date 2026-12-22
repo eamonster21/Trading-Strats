@@ -64,49 +64,105 @@ def add_signals(df, choice, params):
     return df, warmup
 
 
-def simulate(df, initial, monthly, cooldown=3):
-    """Run the tranche rule and the monthly-DCA benchmark over every row of df.
+def add_features(df, trend_len, leverage, leverage_cost):
+    """Columns used by the comparison strategies. Computed on the full history, using past data only."""
+    df = df.copy()
+    close = df["Close"]
+    df["Trend_MA"] = close.rolling(trend_len).mean()
+    df["High_252"] = close.rolling(252, min_periods=1).max()
+    # Simulated daily-reset leveraged fund: leverage x daily move, minus fees and borrowing
+    days = df.index.to_series().diff().dt.days.fillna(0)
+    daily = leverage * close.pct_change().fillna(0) - leverage_cost * days / 365.25
+    df["Lev_Price"] = close.iloc[0] * (1 + daily.clip(lower=-0.99)).cumprod()
+    return df
 
-    Each cycle splits the cash into three: 1/3 of it, then 1/2 of the rest, then all of the rest
-    (deposits made mid-cycle are included), so three buys deploy 100%.
+
+DCA = "Monthly DCA"
+TRANCHE = "Your tranche rule"
+DIP = "DCA + dip reserve"
+TREND = "Trend filter"
+LEV = "Leveraged DCA"
+LEV_TREND = "Leveraged + trend filter"
+STRATEGIES = [DCA, TRANCHE, DIP, TREND, LEV, LEV_TREND]
+
+
+def simulate(df, name, initial, monthly, cash_rate=0.0, reserve=0.3, dip=0.10, cooldown=3):
+    """Run one strategy. Every strategy receives the same deposits on the same days.
+
+    Trades happen at that day's close. Idle cash earns `cash_rate` a year.
     """
-    close = df["Close"].to_numpy(dtype=float)
-    month = (df.index.year * 12 + df.index.month).to_numpy()
-    signals = [df[c].to_numpy(dtype=bool) for c in ("Signal_T1", "Signal_T2", "Signal_T3")]
-    reset = df["Reset"].to_numpy(dtype=bool)
+    close = df["Close"].tolist()
+    price = df["Lev_Price"].tolist() if name in (LEV, LEV_TREND) else close
+    month = (df.index.year * 12 + df.index.month).tolist()
+    gap_days = df.index.to_series().diff().dt.days.fillna(0).tolist()
+    ma = df["Trend_MA"].tolist()
+    high = df["High_252"].tolist()
+    if name == TRANCHE:
+        signals = [df[c].tolist() for c in ("Signal_T1", "Signal_T2", "Signal_T3")]
+        reset = df["Reset"].tolist()
 
     n = len(close)
-    value, bench, cash_hist, deposits = np.zeros(n), np.zeros(n), np.zeros(n), np.zeros(n)
-    cash, shares, invested = float(initial), 0.0, float(initial)
-    bench_shares = initial / close[0]
+    value, cash_hist, deposits = np.zeros(n), np.zeros(n), np.zeros(n)
+    cash, units, invested = float(initial), 0.0, float(initial)
+    held_back = 0.0  # dip reserve
     tranche, wait, current_month = 0, 0, month[0]
     trades = []
 
+    def buy(i, amount, label):
+        nonlocal cash, units
+        if amount <= 0.01:
+            return
+        units += amount / price[i]
+        cash -= amount
+        trades.append({"i": i, "label": label, "price": close[i], "amount": amount, "cash": cash})
+
     for i in range(n):
-        price = close[i]
-        if month[i] != current_month:
+        if cash > 0 and cash_rate:
+            growth = (1 + cash_rate) ** (gap_days[i] / 365.25)
+            cash *= growth
+            held_back *= growth
+        new_money = 0.0
+        if i == 0:
+            new_money = float(initial)
+        elif month[i] != current_month:
             current_month = month[i]
-            cash += monthly
-            invested += monthly
-            deposits[i] = monthly
-            bench_shares += monthly / price
-        if reset[i]:
-            tranche = 0
-        if wait > 0:
-            wait -= 1
-        if cash > 10 and wait == 0 and tranche < 3 and signals[tranche][i]:
-            amount = cash / (3 - tranche)
-            shares += amount / price
-            cash -= amount
-            tranche += 1
-            wait = cooldown
-            trades.append({"i": i, "tranche": tranche, "price": price, "amount": amount, "cash": cash})
-        value[i] = cash + shares * price
-        bench[i] = bench_shares * price
+            new_money = float(monthly)
+            cash += new_money
+            invested += new_money
+            deposits[i] = new_money
+        month_start = i == 0 or deposits[i] > 0 or month[i] != month[i - 1]
+
+        if name in (DCA, LEV):
+            buy(i, cash, "Deposit")
+        elif name == DIP:
+            if new_money:
+                held_back += new_money * reserve
+                buy(i, min(cash, new_money * (1 - reserve)), "Deposit")
+            if held_back > 0.01 and close[i] <= high[i] * (1 - dip):
+                buy(i, min(cash, held_back), "Dip buy")
+                held_back = 0.0
+        elif name in (TREND, LEV_TREND):
+            if month_start:
+                if not close[i] < ma[i]:  # also invests if the average is not ready yet
+                    buy(i, cash, "Buy")
+                elif units > 0:
+                    proceeds = units * price[i]
+                    cash += proceeds
+                    units = 0.0
+                    trades.append({"i": i, "label": "Sell", "price": close[i], "amount": proceeds, "cash": cash})
+        elif name == TRANCHE:
+            if reset[i]:
+                tranche = 0
+            if wait > 0:
+                wait -= 1
+            if cash > 10 and wait == 0 and tranche < 3 and signals[tranche][i]:
+                buy(i, cash / (3 - tranche), f"Tranche {tranche + 1}")
+                tranche += 1
+                wait = cooldown
+        value[i] = cash + units * price[i]
         cash_hist[i] = cash
 
-    return {"value": value, "bench": bench, "cash": cash_hist, "deposits": deposits,
-            "invested": invested, "trades": trades}
+    return {"value": value, "cash": cash_hist, "deposits": deposits, "invested": invested, "trades": trades}
 
 
 def drawdown(values, deposits):
@@ -118,24 +174,22 @@ def drawdown(values, deposits):
     return (growth / np.maximum.accumulate(growth) - 1) * 100
 
 
-def rolling_windows(df, warmup, months, initial, monthly, step=21):
-    """Run the same rules from many start dates; one row per window of `months` calendar months."""
+def rolling_windows(df, names, months, initial, monthly, step=21, **options):
+    """Start the strategies on many dates inside df; one row per (start date, strategy)."""
     rows = []
-    last_date = df.index[-1]
-    for start in range(warmup, len(df), step):
+    for start in range(0, len(df), step):
         end_date = df.index[start] + pd.DateOffset(months=months)
-        if end_date > last_date:
+        if end_date > df.index[-1]:
             break
-        end = df.index.searchsorted(end_date, side="right")
-        r = simulate(df.iloc[start:end], initial, monthly)
-        if r["invested"] <= 0:
-            continue
-        rows.append({
-            "start": df.index[start],
-            "strategy": (r["value"][-1] / r["invested"] - 1) * 100,
-            "dca": (r["bench"][-1] / r["invested"] - 1) * 100,
-            "strategy_dd": drawdown(r["value"], r["deposits"]).min(),
-            "dca_dd": drawdown(r["bench"], r["deposits"]).min(),
-            "cash_pct": r["cash"][-1] / r["value"][-1] * 100,
-        })
+        window = df.iloc[start:df.index.searchsorted(end_date, side="right")]
+        for name in names:
+            r = simulate(window, name, initial, monthly, **options)
+            if r["invested"] <= 0:
+                continue
+            rows.append({
+                "start": df.index[start],
+                "strategy": name,
+                "ret": (r["value"][-1] / r["invested"] - 1) * 100,
+                "max_dd": drawdown(r["value"], r["deposits"]).min(),
+            })
     return pd.DataFrame(rows)
