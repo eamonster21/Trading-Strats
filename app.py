@@ -5,6 +5,7 @@ import numpy as np
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 from datetime import datetime, timedelta
+from engine import add_signals, simulate, drawdown, rolling_windows
 
 # Page Configuration
 st.set_page_config(
@@ -61,15 +62,24 @@ elif indicator_choice == "Moving Average Crossover (MA)":
     long_ma = st.sidebar.slider("Long MA Period", 20, 200, 50)
 
 
+# Indicator settings passed to the engine
+if indicator_choice == "RSI (Relative Strength Index)":
+    params = {"rsi_period": rsi_period, "t1": t1_thresh, "t2": t2_thresh, "t3": t3_thresh}
+elif indicator_choice == "MACD (Moving Average Convergence Divergence)":
+    params = {"fast": int(fast_period), "slow": int(slow_period), "signal": int(signal_period)}
+else:
+    params = {"ma_type": ma_type, "short": short_ma, "long": long_ma}
+
+
 # --- DATA FETCHING & VALIDATION ---
-@st.cache_data
-def load_data(ticker, start, end):
-    adjusted_end = end + timedelta(days=1)
-    df = yf.download(ticker, start=start, end=adjusted_end, auto_adjust=True, progress=False)
-    
+@st.cache_data(ttl=3600)
+def load_data(ticker):
+    # Full history, so indicators are warmed up before the start date and the rolling test has data
+    df = yf.download(ticker, period="max", auto_adjust=True, progress=False)
+
     if df.empty:
         return pd.DataFrame()
-        
+
     if isinstance(df.columns, pd.MultiIndex):
         try:
             df = df.xs(ticker, axis=1, level=1)
@@ -77,176 +87,56 @@ def load_data(ticker, start, end):
             df = df.droplevel(1, axis=1)
 
     df.columns = [str(col).capitalize() for col in df.columns]
-    return df
+    return df.dropna(subset=["Close"])
 
 if start_date >= end_date:
     st.error("Date Error: Start Date must be earlier than End Date.")
     st.stop()
 
+if initial_capital <= 0 and monthly_contribution <= 0:
+    st.error("Enter a starting lump sum or a monthly contribution above zero.")
+    st.stop()
+
 try:
-    df = load_data(ticker_symbol, start_date, end_date)
-    
-    if df.empty or 'Close' not in df.columns:
-        st.error(f"No valid price data returned for '{ticker_symbol}' between {start_date} and {end_date}.")
-        st.stop()
+    history = load_data(ticker_symbol)
+    if history.empty or "Close" not in history.columns:
+        history = None
+except Exception as e:
+    st.error(f"Could not download data: {e}")
+    history = None
 
-    # Calculate Indicators & Tranche Signal Triggers
-    df['Signal_T1'] = False
-    df['Signal_T2'] = False
-    df['Signal_T3'] = False
+if history is None:
+    st.error(f"No price data returned for '{ticker_symbol}'.")
+    st.stop()
 
-    if indicator_choice == "RSI (Relative Strength Index)":
-        delta = df['Close'].diff()
-        gain = (delta.where(delta > 0, 0)).rolling(window=rsi_period).mean()
-        loss = (-delta.where(delta < 0, 0)).rolling(window=rsi_period).mean()
-        rs = gain / loss
-        df['Indicator'] = 100 - (100 / (1 + rs))
-        
-        df['Signal_T1'] = df['Indicator'] <= t1_thresh
-        df['Signal_T2'] = df['Indicator'] <= t2_thresh
-        df['Signal_T3'] = df['Indicator'] <= t3_thresh
+full, warmup = add_signals(history, indicator_choice, params)
+usable = full.iloc[warmup:]
+df = usable[(usable.index >= pd.Timestamp(start_date)) & (usable.index <= pd.Timestamp(end_date))].copy()
 
-    elif indicator_choice == "MACD (Moving Average Convergence Divergence)":
-        ema_fast = df['Close'].ewm(span=fast_period, adjust=False).mean()
-        ema_slow = df['Close'].ewm(span=slow_period, adjust=False).mean()
-        df['MACD'] = ema_fast - ema_slow
-        df['Signal_Line'] = df['MACD'].ewm(span=signal_period, adjust=False).mean()
-        df['Histogram'] = df['MACD'] - df['Signal_Line']
-        
-        df['Signal_T1'] = (df['Histogram'] < 0) & (df['Histogram'] > df['Histogram'].shift(1))
-        df['Signal_T2'] = (df['MACD'] < 0) & (df['MACD'] > df['Signal_Line'])
-        df['Signal_T3'] = df['MACD'] < df['MACD'].min() * 0.5
+if len(df) < 2:
+    st.error(f"Not enough data for '{ticker_symbol}' between {start_date} and {end_date}.")
+    st.stop()
 
-    elif indicator_choice == "Moving Average Crossover (MA)":
-        if ma_type == "SMA (Simple)":
-            df['Short_MA'] = df['Close'].rolling(window=short_ma).mean()
-            df['Long_MA'] = df['Close'].rolling(window=long_ma).mean()
-        else:
-            df['Short_MA'] = df['Close'].ewm(span=short_ma, adjust=False).mean()
-            df['Long_MA'] = df['Close'].ewm(span=long_ma, adjust=False).mean()
-            
-        df['Signal_T1'] = df['Close'] <= df['Short_MA']
-        df['Signal_T2'] = df['Close'] <= df['Long_MA']
-        df['Signal_T3'] = df['Close'] <= (df['Long_MA'] * 0.95)
+tab_single, tab_rolling = st.tabs(["Selected dates", "Every start date"])
 
-    df = df.dropna()
+with tab_single:
+    result = simulate(df, initial_capital, monthly_contribution)
+    total_invested_capital = result["invested"]
+    df["Portfolio_Value"] = result["value"]
+    df["DCA_Value"] = result["bench"]
+    df["Cash_Reserve"] = result["cash"]
+    df["Drawdown"] = drawdown(result["value"], result["deposits"])
+    dca_drawdown = drawdown(result["bench"], result["deposits"]).min()
+    execution_log = [{
+        "Date_Obj": df.index[t["i"]],
+        "Date": df.index[t["i"]].strftime("%Y-%m-%d"),
+        "Action": f"Tranche {t['tranche']}",
+        "Price": f"${t['price']:,.2f}",
+        "Amount Invested": f"${t['amount']:,.2f}",
+        "Remaining Cash": f"${t['cash']:,.2f}",
+    } for t in result["trades"]]
 
-    # --- CONTINUOUS MULTI-TRANCHE SIMULATION LOGIC ---
-    cash_pool = initial_capital
-    shares_owned = 0
-    
-    # Baseline comparison (DCA on day 1 of month vs Lump sum)
-    dca_shares = initial_capital / float(df['Close'].iloc[0])
-    
-    current_month = None
-    tranches_in_current_cycle = 0
-    cooldown_days = 0
-    
-    total_invested_capital = initial_capital
-    
-    portfolio_history = []
-    dca_history = []
-    cash_history = []
-    drawdown_history = []
-    execution_log = []
-
-    peak_portfolio_val = initial_capital
-
-    for index, row in df.iterrows():
-        price = float(row['Close'])
-
-        # Monthly Capital Ingestion (Triggers on first trading day of new month)
-        if current_month != index.month:
-            if current_month is not None:  # Exclude day 1 initial deposit
-                cash_pool += monthly_contribution
-                total_invested_capital += monthly_contribution
-                
-                # Benchmark DCA executes purchase monthly on 1st trading day
-                dca_shares += monthly_contribution / price
-                
-            current_month = index.month
-
-        # Reset cycle if indicator recovers (e.g., RSI > threshold + 5)
-        if indicator_choice == "RSI (Relative Strength Index)":
-            if row['Indicator'] > (t1_thresh + 5):
-                tranches_in_current_cycle = 0
-
-        if cooldown_days > 0:
-            cooldown_days -= 1
-
-        # Continuous Tranche Deployment Logic (Triggers whenever conditions are met)
-        if cash_pool > 10 and cooldown_days == 0:
-            tranche_amount = cash_pool / 3  # Deploy 1/3 of accumulated cash pool
-            
-            # Tranche 1 Entry
-            if tranches_in_current_cycle == 0 and row['Signal_T1']:
-                bought = tranche_amount / price
-                shares_owned += bought
-                cash_pool -= tranche_amount
-                tranches_in_current_cycle = 1
-                cooldown_days = 3
-                execution_log.append({
-                    "Date_Obj": index,
-                    "Date": index.strftime('%Y-%m-%d'),
-                    "Action": "Tranche 1",
-                    "Price": f"${price:,.2f}",
-                    "Amount Invested": f"${tranche_amount:,.2f}",
-                    "Remaining Cash": f"${cash_pool:,.2f}"
-                })
-
-            # Tranche 2 Entry
-            elif tranches_in_current_cycle == 1 and row['Signal_T2']:
-                bought = tranche_amount / price
-                shares_owned += bought
-                cash_pool -= tranche_amount
-                tranches_in_current_cycle = 2
-                cooldown_days = 3
-                execution_log.append({
-                    "Date_Obj": index,
-                    "Date": index.strftime('%Y-%m-%d'),
-                    "Action": "Tranche 2",
-                    "Price": f"${price:,.2f}",
-                    "Amount Invested": f"${tranche_amount:,.2f}",
-                    "Remaining Cash": f"${cash_pool:,.2f}"
-                })
-
-            # Tranche 3 Entry
-            elif tranches_in_current_cycle == 2 and row['Signal_T3']:
-                bought = tranche_amount / price
-                shares_owned += bought
-                cash_pool -= tranche_amount
-                tranches_in_current_cycle = 3
-                cooldown_days = 3
-                execution_log.append({
-                    "Date_Obj": index,
-                    "Date": index.strftime('%Y-%m-%d'),
-                    "Action": "Tranche 3",
-                    "Price": f"${price:,.2f}",
-                    "Amount Invested": f"${tranche_amount:,.2f}",
-                    "Remaining Cash": f"${cash_pool:,.2f}"
-                })
-
-        # Track daily portfolio value
-        current_strategy_val = cash_pool + (shares_owned * price)
-        current_dca_val = (dca_shares * price)
-        
-        # Calculate Peak and Drawdown
-        if current_strategy_val > peak_portfolio_val:
-            peak_portfolio_val = current_strategy_val
-            
-        daily_dd = ((current_strategy_val - peak_portfolio_val) / peak_portfolio_val) * 100
-        
-        portfolio_history.append(current_strategy_val)
-        dca_history.append(current_dca_val)
-        cash_history.append(cash_pool)
-        drawdown_history.append(daily_dd)
-
-    df['Portfolio_Value'] = portfolio_history
-    df['DCA_Value'] = dca_history
-    df['Cash_Reserve'] = cash_history
-    df['Drawdown'] = drawdown_history
-    
-    max_drawdown = df['Drawdown'].min()
+    max_drawdown = df["Drawdown"].min()
 
     # --- KPI METRICS ---
     final_tranche_val = df['Portfolio_Value'].iloc[-1]
@@ -303,6 +193,7 @@ try:
     
     col_d1, col_d2, col_d3 = st.columns(3)
     col_d1.metric("Max Portfolio Drawdown", f"{max_drawdown:.2f}%")
+    col_d1.caption(f"Monthly DCA: {dca_drawdown:.2f}%. New deposits are excluded from both.")
     col_d2.metric("Total Trades Executed", f"{len(execution_log)} Tranches")
     col_d3.metric("Ending Cash Reserve", f"${final_cash_reserve:,.2f}")
 
@@ -320,5 +211,35 @@ try:
     else:
         st.info("No tranche entries were triggered during this period based on your indicator thresholds.")
 
-except Exception as e:
-    st.error(f"Error executing backtest: {e}")
+
+with tab_rolling:
+    st.markdown("The same rules and deposits, started on many different dates across the ticker's whole history. "
+                "The Start Date and End Date in the sidebar are not used here.")
+    months = st.slider("Length of each test (months)", 6, 120, 24, step=6)
+    windows = rolling_windows(full, warmup, months, initial_capital, monthly_contribution)
+
+    if windows.empty:
+        st.info("Not enough history for a test of this length. Choose a shorter one.")
+    else:
+        gap = windows["strategy"] - windows["dca"]
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric("Start dates tested", f"{len(windows)}")
+        k2.metric("Tranche beat DCA", f"{(gap > 0).mean() * 100:.0f}%")
+        k3.metric("Median gap", f"{gap.median():+.2f} pts")
+        k4.metric("Avg cash left uninvested", f"{windows['cash_pct'].mean():.0f}%")
+
+        summary = pd.DataFrame({
+            "Tranche Strategy": [windows["strategy"].median(), windows["strategy"].quantile(0.05),
+                                 windows["strategy"].min(), windows["strategy_dd"].median()],
+            "Monthly DCA": [windows["dca"].median(), windows["dca"].quantile(0.05),
+                            windows["dca"].min(), windows["dca_dd"].median()],
+        }, index=["Median return %", "Worst 5% return %", "Worst return %", "Median max drawdown %"])
+        st.dataframe(summary.style.format("{:.2f}"), use_container_width=True)
+
+        fig_gap = go.Figure(go.Scatter(x=windows["start"], y=gap, name="Tranche minus DCA", line=dict(color="#2563eb")))
+        fig_gap.add_hline(y=0, line_dash="dot", line_color="gray")
+        fig_gap.update_layout(height=380, title_text="Return gap by start date (above zero = tranche ahead)",
+                              yaxis_title="Percentage points", hovermode="x unified")
+        st.plotly_chart(fig_gap, use_container_width=True)
+        st.caption("Start dates are about a month apart and their windows overlap, so they are not independent tests. "
+                   "Uninvested cash earns no interest here. Past results do not predict future results.")
