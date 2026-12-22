@@ -4,21 +4,22 @@ import pandas as pd
 import numpy as np
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
-from datetime import datetime, timedelta
-from engine import add_signals, simulate, drawdown, rolling_windows
+from datetime import timedelta
+from engine import (add_signals, add_features, simulate, drawdown, rolling_windows,
+                    STRATEGIES, DCA, TRANCHE)
 
 # Page Configuration
 st.set_page_config(
-    page_title="Continuous Multi-Indicator Tranche Backtester",
+    page_title="Strategy Backtester",
     page_icon="📈",
     layout="wide"
 )
 
-st.title("📈 Continuous 3-Tranche Investment Backtester")
-st.markdown("Simulate continuous monthly capital deposits and tranche entries whenever indicator conditions trigger.")
+st.title("📈 Strategy Backtester vs DCA")
+st.markdown("Every strategy gets the same money on the same days. Drag the period slider and all charts follow.")
 
 # --- SIDEBAR CONTROLS ---
-st.sidebar.header("1. Asset & Date Selection")
+st.sidebar.header("1. Asset")
 
 TICKER_LIST = [
     "SPY", "QQQ", "VOO", "IVV", "VTI", 
@@ -30,15 +31,12 @@ selected_ticker = st.sidebar.selectbox("Select Asset Ticker:", TICKER_LIST)
 custom_ticker = st.sidebar.text_input("Or enter custom ticker (e.g., META, AAPL):", value="").strip().upper()
 ticker_symbol = custom_ticker if custom_ticker else selected_ticker
 
-col_s1, col_s2 = st.sidebar.columns(2)
-start_date = col_s1.date_input("Start Date", value=datetime.today() - timedelta(days=730))
-end_date = col_s2.date_input("End Date", value=datetime.today())
-
 st.sidebar.header("2. Capital & Cashflow Model")
 initial_capital = st.sidebar.number_input("Initial Starting Lump Sum ($)", value=10000, step=1000)
 monthly_contribution = st.sidebar.number_input("Monthly Contribution ($/month)", value=1000, step=100)
+cash_rate = st.sidebar.slider("Interest on idle cash (% a year)", 0.0, 8.0, 3.0, 0.25) / 100
 
-st.sidebar.header("3. Strategy & Indicator Setup")
+st.sidebar.header("3. Your Tranche Rule")
 indicator_choice = st.sidebar.selectbox(
     "Primary Technical Indicator",
     ["RSI (Relative Strength Index)", "MACD (Moving Average Convergence Divergence)", "Moving Average Crossover (MA)"]
@@ -61,6 +59,13 @@ elif indicator_choice == "Moving Average Crossover (MA)":
     short_ma = st.sidebar.slider("Short MA Period", 5, 50, 20)
     long_ma = st.sidebar.slider("Long MA Period", 20, 200, 50)
 
+
+st.sidebar.header("4. Other Strategies")
+trend_len = st.sidebar.slider("Trend average (days)", 50, 300, 200, 10)
+reserve = st.sidebar.slider("Dip reserve: % of each deposit held back", 10, 100, 30, 5) / 100
+dip = st.sidebar.slider("Dip reserve: buy when this % below 1-year high", 5, 40, 10, 1) / 100
+leverage = st.sidebar.slider("Leverage for leveraged strategies", 1.0, 3.0, 2.0, 0.25)
+leverage_cost = st.sidebar.slider("Yearly cost of leverage (%: fees + borrowing)", 0.0, 12.0, 5.0, 0.5) / 100
 
 # Indicator settings passed to the engine
 if indicator_choice == "RSI (Relative Strength Index)":
@@ -89,10 +94,6 @@ def load_data(ticker):
     df.columns = [str(col).capitalize() for col in df.columns]
     return df.dropna(subset=["Close"])
 
-if start_date >= end_date:
-    st.error("Date Error: Start Date must be earlier than End Date.")
-    st.stop()
-
 if initial_capital <= 0 and monthly_contribution <= 0:
     st.error("Enter a starting lump sum or a monthly contribution above zero.")
     st.stop()
@@ -110,136 +111,136 @@ if history is None:
     st.stop()
 
 full, warmup = add_signals(history, indicator_choice, params)
-usable = full.iloc[warmup:]
-df = usable[(usable.index >= pd.Timestamp(start_date)) & (usable.index <= pd.Timestamp(end_date))].copy()
+full = add_features(full, trend_len, leverage, leverage_cost)
+usable = full.iloc[max(warmup, trend_len):]
 
-if len(df) < 2:
-    st.error(f"Not enough data for '{ticker_symbol}' between {start_date} and {end_date}.")
+if len(usable) < 30:
+    st.error(f"'{ticker_symbol}' does not have enough history for these indicator settings.")
     st.stop()
 
-tab_single, tab_rolling = st.tabs(["Selected dates", "Every start date"])
+# --- ONE DRAGGABLE PERIOD THAT DRIVES EVERY CHART ---
+first_day, last_day = usable.index[0].date(), usable.index[-1].date()
+default_start = max(first_day, (usable.index[-1] - pd.DateOffset(years=10)).date())
+start_date, end_date = st.slider(
+    "Period (drag either end)", min_value=first_day, max_value=last_day,
+    value=(default_start, last_day), step=timedelta(days=1), format="DD MMM YYYY",
+    key=f"period_{ticker_symbol}_{first_day}")
 
-with tab_single:
-    result = simulate(df, initial_capital, monthly_contribution)
-    total_invested_capital = result["invested"]
-    df["Portfolio_Value"] = result["value"]
-    df["DCA_Value"] = result["bench"]
-    df["Cash_Reserve"] = result["cash"]
-    df["Drawdown"] = drawdown(result["value"], result["deposits"])
-    dca_drawdown = drawdown(result["bench"], result["deposits"]).min()
-    execution_log = [{
-        "Date_Obj": df.index[t["i"]],
-        "Date": df.index[t["i"]].strftime("%Y-%m-%d"),
-        "Action": f"Tranche {t['tranche']}",
-        "Price": f"${t['price']:,.2f}",
-        "Amount Invested": f"${t['amount']:,.2f}",
-        "Remaining Cash": f"${t['cash']:,.2f}",
-    } for t in result["trades"]]
+df = usable[(usable.index >= pd.Timestamp(start_date)) & (usable.index <= pd.Timestamp(end_date))]
+if len(df) < 30:
+    st.warning("Drag the period wider: at least 30 trading days are needed.")
+    st.stop()
 
-    max_drawdown = df["Drawdown"].min()
+period_label = f"{df.index[0]:%d %b %Y} to {df.index[-1]:%d %b %Y}"
+st.caption(f"{ticker_symbol}: {period_label} ({len(df):,} trading days)")
 
-    # --- KPI METRICS ---
-    final_tranche_val = df['Portfolio_Value'].iloc[-1]
-    final_dca_val = df['DCA_Value'].iloc[-1]
-    final_cash_reserve = df['Cash_Reserve'].iloc[-1]
-    
-    tranche_return = ((final_tranche_val / total_invested_capital) - 1) * 100
-    dca_return = ((final_dca_val / total_invested_capital) - 1) * 100
+names = st.multiselect("Strategies to compare", STRATEGIES, default=STRATEGIES)
+if DCA not in names:
+    names = [DCA] + names  # always keep the benchmark
 
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Strategy Value", f"${final_tranche_val:,.2f}", f"{tranche_return:+.2f}%")
-    m2.metric("Standard Monthly DCA Value", f"${final_dca_val:,.2f}", f"{dca_return:+.2f}%")
-    m3.metric("Total Capital Deposited", f"${total_invested_capital:,.2f}")
-    m4.metric("Uninvested Cash Reserve", f"${final_cash_reserve:,.2f}")
+options = {"cash_rate": cash_rate, "reserve": reserve, "dip": dip}
+COLORS = dict(zip(STRATEGIES, ["#94a3b8", "#2563eb", "#f59e0b", "#10b981", "#ef4444", "#8b5cf6"]))
 
-    # --- INTERACTIVE PLOTLY CHART ---
-    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.08, row_heights=[0.7, 0.3])
 
-    # Portfolio Performance
-    fig.add_trace(go.Scatter(x=df.index, y=df['Portfolio_Value'], name="Tranche Strategy", line=dict(color="#2563eb", width=2)), row=1, col=1)
-    fig.add_trace(go.Scatter(x=df.index, y=df['DCA_Value'], name="Standard Monthly DCA", line=dict(color="#94a3b8", dash="dash")), row=1, col=1)
+def line(x, y, name):
+    return go.Scatter(x=x, y=y, name=name, line=dict(color=COLORS[name], width=2, dash="dash" if name == DCA else "solid"))
 
-    # Executed Tranche Buy Annotations
-    for log in execution_log:
-        trade_date = log["Date_Obj"]
-        trade_label = log["Action"]
-        if trade_date in df.index:
-            fig.add_annotation(
-                x=trade_date, 
-                y=df.loc[trade_date, 'Portfolio_Value'], 
-                text=f"<b>{trade_label}</b>", 
-                showarrow=True, 
-                arrowhead=2, 
-                row=1, col=1
-            )
 
-    # Indicator or Cash Reserve Tracking
-    if indicator_choice == "RSI (Relative Strength Index)":
-        fig.add_trace(go.Scatter(x=df.index, y=df['Indicator'], name="RSI", line=dict(color="#8b5cf6")), row=2, col=1)
-        fig.add_hline(y=t1_thresh, line_dash="dot", line_color="orange", row=2, col=1)
-        fig.add_hline(y=t3_thresh, line_dash="dot", line_color="red", row=2, col=1)
+def style(fig, title, height=450, y_title=None):
+    fig.update_layout(title_text=title, height=height, hovermode="x unified", yaxis_title=y_title,
+                      legend=dict(orientation="h", y=-0.15))
+    return fig
 
-    elif indicator_choice == "Moving Average Crossover (MA)":
-        fig.add_trace(go.Scatter(x=df.index, y=df['Close'], name="Price", line=dict(color="#000000")), row=2, col=1)
-        fig.add_trace(go.Scatter(x=df.index, y=df['Short_MA'], name="Short MA", line=dict(color="#f59e0b")), row=2, col=1)
-        fig.add_trace(go.Scatter(x=df.index, y=df['Long_MA'], name="Long MA", line=dict(color="#ef4444")), row=2, col=1)
 
-    fig.update_layout(height=600, title_text=f"{ticker_symbol} Continuous Backtest Performance", hovermode="x unified")
-    st.plotly_chart(fig, use_container_width=True)
+@st.cache_data(show_spinner="Testing every start date...")
+def cached_windows(frame, names, months, initial, monthly, cash_rate, reserve, dip):
+    return rolling_windows(frame, list(names), months, initial, monthly,
+                           cash_rate=cash_rate, reserve=reserve, dip=dip)
 
-    # --- PERFORMANCE & RISK METRICS ---
-    st.markdown("---")
-    st.subheader("📊 Risk & Drawdown Metrics")
-    
-    col_d1, col_d2, col_d3 = st.columns(3)
-    col_d1.metric("Max Portfolio Drawdown", f"{max_drawdown:.2f}%")
-    col_d1.caption(f"Monthly DCA: {dca_drawdown:.2f}%. New deposits are excluded from both.")
-    col_d2.metric("Total Trades Executed", f"{len(execution_log)} Tranches")
-    col_d3.metric("Ending Cash Reserve", f"${final_cash_reserve:,.2f}")
 
-    # Drawdown Chart
-    st.markdown("##### Portfolio Drawdown Over Time (%)")
-    st.area_chart(df['Drawdown'])
+tab_compare, tab_rolling, tab_tranche = st.tabs(["Compare", "Every start date", "Tranche details"])
 
-    # --- EXECUTION LOG TABLE ---
-    st.markdown("---")
-    st.subheader("📜 Tranche Execution Log")
-    
-    if execution_log:
-        trade_df = pd.DataFrame(execution_log).drop(columns=["Date_Obj"])
-        st.dataframe(trade_df, use_container_width=True)
-    else:
-        st.info("No tranche entries were triggered during this period based on your indicator thresholds.")
+with tab_compare:
+    results = {n: simulate(df, n, initial_capital, monthly_contribution, **options) for n in names}
+    drawdowns = {n: drawdown(r["value"], r["deposits"]) for n, r in results.items()}
+    invested = results[DCA]["invested"]
+    dca_final = results[DCA]["value"][-1]
 
+    st.metric("Total capital deposited", f"${invested:,.0f}")
+    table = pd.DataFrame([{
+        "Strategy": n,
+        "Final value $": r["value"][-1],
+        "Return on deposits %": (r["value"][-1] / r["invested"] - 1) * 100,
+        "Versus DCA $": r["value"][-1] - dca_final,
+        "Max drawdown %": drawdowns[n].min(),
+        "Cash at end $": r["cash"][-1],
+        "Trades": len(r["trades"]),
+    } for n, r in results.items()]).set_index("Strategy").sort_values("Final value $", ascending=False)
+    st.dataframe(table.style.format("{:,.1f}"), use_container_width=True)
+
+    fig = go.Figure([line(df.index, results[n]["value"], n) for n in names])
+    st.plotly_chart(style(fig, f"Portfolio value, {period_label}", 500, "$"), use_container_width=True)
+
+    fig_dd = go.Figure([line(df.index, drawdowns[n], n) for n in names])
+    st.plotly_chart(style(fig_dd, f"Drawdown, {period_label}", 380, "%"), use_container_width=True)
+    st.caption("Leveraged strategies are simulated from daily moves, not from a real fund. They can lose most of "
+               "their value in a crash. Trend filters are checked once a month.")
 
 with tab_rolling:
-    st.markdown("The same rules and deposits, started on many different dates across the ticker's whole history. "
-                "The Start Date and End Date in the sidebar are not used here.")
-    months = st.slider("Length of each test (months)", 6, 120, 24, step=6)
-    windows = rolling_windows(full, warmup, months, initial_capital, monthly_contribution)
+    st.markdown(f"The same rules started about once a month **inside your selected period** ({period_label}).")
+    months = st.slider("Length of each test (months, drag)", 6, 240, 36, step=6)
+    windows = cached_windows(df, tuple(names), months, initial_capital, monthly_contribution, cash_rate, reserve, dip)
 
     if windows.empty:
-        st.info("Not enough history for a test of this length. Choose a shorter one.")
+        st.info("The selected period is shorter than one test. Drag the period wider or shorten the test length.")
     else:
-        gap = windows["strategy"] - windows["dca"]
-        k1, k2, k3, k4 = st.columns(4)
-        k1.metric("Start dates tested", f"{len(windows)}")
-        k2.metric("Tranche beat DCA", f"{(gap > 0).mean() * 100:.0f}%")
-        k3.metric("Median gap", f"{gap.median():+.2f} pts")
-        k4.metric("Avg cash left uninvested", f"{windows['cash_pct'].mean():.0f}%")
+        wide = windows.pivot(index="start", columns="strategy", values="ret")
+        dds = windows.pivot(index="start", columns="strategy", values="max_dd")
+        summary = pd.DataFrame([{
+            "Strategy": n,
+            "Beat DCA % of starts": (wide[n] > wide[DCA]).mean() * 100 if n != DCA else np.nan,
+            "Median gap vs DCA (pts)": (wide[n] - wide[DCA]).median(),
+            "Median return %": wide[n].median(),
+            "Worst 5% return %": wide[n].quantile(0.05),
+            "Worst max drawdown %": dds[n].min(),
+        } for n in names]).set_index("Strategy")
+        st.metric("Start dates tested", f"{len(wide)}")
+        st.dataframe(summary.style.format("{:,.1f}", na_rep="benchmark"), use_container_width=True)
 
-        summary = pd.DataFrame({
-            "Tranche Strategy": [windows["strategy"].median(), windows["strategy"].quantile(0.05),
-                                 windows["strategy"].min(), windows["strategy_dd"].median()],
-            "Monthly DCA": [windows["dca"].median(), windows["dca"].quantile(0.05),
-                            windows["dca"].min(), windows["dca_dd"].median()],
-        }, index=["Median return %", "Worst 5% return %", "Worst return %", "Median max drawdown %"])
-        st.dataframe(summary.style.format("{:.2f}"), use_container_width=True)
-
-        fig_gap = go.Figure(go.Scatter(x=windows["start"], y=gap, name="Tranche minus DCA", line=dict(color="#2563eb")))
+        fig_gap = go.Figure([line(wide.index, wide[n] - wide[DCA], n) for n in names if n != DCA])
         fig_gap.add_hline(y=0, line_dash="dot", line_color="gray")
-        fig_gap.update_layout(height=380, title_text="Return gap by start date (above zero = tranche ahead)",
-                              yaxis_title="Percentage points", hovermode="x unified")
-        st.plotly_chart(fig_gap, use_container_width=True)
-        st.caption("Start dates are about a month apart and their windows overlap, so they are not independent tests. "
-                   "Uninvested cash earns no interest here. Past results do not predict future results.")
+        st.plotly_chart(style(fig_gap, f"Return minus DCA, by start date ({months}-month tests)", 420, "points"),
+                        use_container_width=True)
+        st.caption("Above zero means the strategy finished ahead of DCA. Windows overlap, so they are not independent.")
+
+with tab_tranche:
+    r = simulate(df, TRANCHE, initial_capital, monthly_contribution, **options)
+    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.08, row_heights=[0.65, 0.35])
+    fig.add_trace(go.Scatter(x=df.index, y=df["Close"], name="Price", line=dict(color="#64748b")), row=1, col=1)
+    buys = [t["i"] for t in r["trades"]]
+    fig.add_trace(go.Scatter(x=df.index[buys], y=df["Close"].iloc[buys], mode="markers", name="Tranche buy",
+                             marker=dict(color="#2563eb", size=10, symbol="triangle-up")), row=1, col=1)
+
+    if indicator_choice == "RSI (Relative Strength Index)":
+        fig.add_trace(go.Scatter(x=df.index, y=df["Indicator"], name="RSI", line=dict(color="#8b5cf6")), row=2, col=1)
+        for level, color in ((t1_thresh, "orange"), (t2_thresh, "gray"), (t3_thresh, "red")):
+            fig.add_hline(y=level, line_dash="dot", line_color=color, row=2, col=1)
+    elif indicator_choice == "MACD (Moving Average Convergence Divergence)":
+        fig.add_trace(go.Scatter(x=df.index, y=df["MACD"], name="MACD"), row=2, col=1)
+        fig.add_trace(go.Scatter(x=df.index, y=df["Signal_Line"], name="Signal"), row=2, col=1)
+    else:
+        fig.add_trace(go.Scatter(x=df.index, y=df["Short_MA"], name="Short MA"), row=1, col=1)
+        fig.add_trace(go.Scatter(x=df.index, y=df["Long_MA"], name="Long MA"), row=1, col=1)
+
+    st.plotly_chart(style(fig, f"Tranche buys, {period_label}", 600), use_container_width=True)
+
+    if r["trades"]:
+        st.dataframe(pd.DataFrame([{
+            "Date": df.index[t["i"]].strftime("%Y-%m-%d"),
+            "Action": t["label"],
+            "Price": f"${t['price']:,.2f}",
+            "Amount Invested": f"${t['amount']:,.2f}",
+            "Remaining Cash": f"${t['cash']:,.2f}",
+        } for t in r["trades"]]), use_container_width=True)
+    else:
+        st.info("No tranche entries were triggered in this period.")
